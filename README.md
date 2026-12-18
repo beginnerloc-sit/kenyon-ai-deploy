@@ -18,7 +18,7 @@ You need a Linux server (or Mac) with **Docker**, **git** and **curl**, about **
 free disk, and the company **OpenAI API key**.
 
 ```bash
-git clone <this repository> kenyon-ai
+git clone https://github.com/beginnerloc-sit/kenyon-ai-deploy.git kenyon-ai
 cd kenyon-ai
 ./kenyon setup
 ```
@@ -46,7 +46,7 @@ The kit runs inside WSL (the Linux that Docker Desktop already uses), not in Pow
    folder (not on C:):
    ```bash
    cd ~
-   git clone <this repository> kenyon-ai
+   git clone https://github.com/beginnerloc-sit/kenyon-ai-deploy.git kenyon-ai
    cd kenyon-ai
    ./kenyon setup
    ```
