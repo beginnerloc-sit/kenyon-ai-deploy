@@ -1,0 +1,89 @@
+# LiteLLM proxy config — https://docs.litellm.ai/docs/proxy/configs
+# Each entry: model_name = what LibreChat sees; litellm_params.model = provider/model.
+# Provider keys are read from litellm/.env via os.environ/...
+model_list:
+  - model_name: gpt-6.3-astra
+    litellm_params:
+      model: openai/gpt-6.3-astra
+      api_key: os.environ/OPENAI_API_KEY
+  - model_name: gpt-6.2-astra
+    litellm_params:
+      model: openai/gpt-6.2-astra
+      api_key: os.environ/OPENAI_API_KEY
+  - model_name: gpt-6.2-sol
+    litellm_params:
+      model: openai/gpt-6.2-sol
+      api_key: os.environ/OPENAI_API_KEY
+  - model_name: gpt-6.1-sol
+    litellm_params:
+      model: openai/gpt-6.1-sol
+      api_key: os.environ/OPENAI_API_KEY
+  - model_name: gpt-6.1-terra
+    litellm_params:
+      model: openai/gpt-6.1-terra
+      api_key: os.environ/OPENAI_API_KEY
+  - model_name: gpt-6-astra
+    litellm_params:
+      model: openai/gpt-6-astra
+      api_key: os.environ/OPENAI_API_KEY
+  - model_name: gpt-6-sol
+    litellm_params:
+      model: openai/gpt-6-sol
+      api_key: os.environ/OPENAI_API_KEY
+  - model_name: gpt-6-luna
+    litellm_params:
+      model: openai/gpt-6-luna
+      api_key: os.environ/OPENAI_API_KEY
+  - model_name: gpt-5.6-sol
+    litellm_params:
+      model: openai/gpt-5.6-sol
+      api_key: os.environ/OPENAI_API_KEY
+  - model_name: gpt-5.6-terra
+    litellm_params:
+      model: openai/gpt-5.6-terra
+      api_key: os.environ/OPENAI_API_KEY
+  - model_name: gpt-5.6-luna
+    litellm_params:
+      model: openai/gpt-5.6-luna
+      api_key: os.environ/OPENAI_API_KEY
+  - model_name: gpt-5.5
+    litellm_params:
+      model: openai/gpt-5.5
+      api_key: os.environ/OPENAI_API_KEY
+  - model_name: gpt-5.5-pro
+    litellm_params:
+      model: openai/gpt-5.5-pro
+      api_key: os.environ/OPENAI_API_KEY
+  - model_name: gpt-5.4-mini
+    litellm_params:
+      model: openai/gpt-5.4-mini
+      api_key: os.environ/OPENAI_API_KEY
+  - model_name: gpt-5.4-nano
+    litellm_params:
+      model: openai/gpt-5.4-nano
+      api_key: os.environ/OPENAI_API_KEY
+  - model_name: gpt-4.1-mini
+    litellm_params:
+      model: openai/gpt-4.1-mini
+      api_key: os.environ/OPENAI_API_KEY
+
+  # Anthropic — uncomment after setting ANTHROPIC_API_KEY in litellm/.env
+  # - model_name: claude-sonnet-5-5
+  #   litellm_params:
+  #     model: anthropic/claude-sonnet-5-5
+  #     api_key: os.environ/ANTHROPIC_API_KEY
+  # - model_name: claude-haiku-5-5
+  #   litellm_params:
+  #     model: anthropic/claude-haiku-5-5
+  #     api_key: os.environ/ANTHROPIC_API_KEY
+
+litellm_settings:
+  drop_params: true   # silently drop params a provider doesn't support
+  # Adds a short "Checked by N guardrails" line to each streamed reply (litellm/guardrail_notice.py)
+  callbacks: guardrail_notice.proxy_handler_instance
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY   # clients (LibreChat) must send this as the API key
+  # Dashboard sign-in only via per-user accounts (email + own password).
+  # admin + master key / UI_USERNAME + UI_PASSWORD are refused. The master key still works for the API.
+  disable_env_credential_login: true

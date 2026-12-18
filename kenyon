@@ -1,0 +1,515 @@
+#!/usr/bin/env bash
+# Kenyon AI: one command to install, run, test, back up and upgrade the stack.
+#   ./kenyon setup      first install on a new server (safe to run again)
+#   ./kenyon help       all commands
+set -euo pipefail
+
+KIT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+APP="$KIT/app"
+LC="$APP/LibreChat"
+CI="$APP/code-interpreter"
+CONF="$KIT/kenyon.conf"
+LC_PROJECT=kenyon
+CI_PROJECT=kenyon-code
+export LIBRECHAT_NETWORK="${LC_PROJECT}_default"
+
+# ---------------------------------------------------------------- helpers
+bold() { printf '\033[1m%s\033[0m\n' "$*"; }
+step() { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
+ok()   { printf '  \033[32m✓\033[0m %s\n' "$*"; }
+warn() { printf '  \033[33m!\033[0m %s\n' "$*"; }
+die()  { printf '\n\033[31mError:\033[0m %s\n' "$*" >&2; exit 1; }
+
+load_versions() { set -a; . "$KIT/versions.env"; set +a; }
+load_conf() { [ -f "$CONF" ] && { set -a; . "$CONF"; set +a; } || true; }
+save_conf() { # save_conf KEY VALUE
+  touch "$CONF"; chmod 600 "$CONF"
+  set_env "$CONF" "$1" "$2"
+}
+
+# set_env FILE KEY VALUE: replace KEY=... or append it (values may contain any characters)
+set_env() {
+  local file="$1" key="$2" value="$3" tmp
+  tmp="$(mktemp)"
+  KEY="$key" VALUE="$value" awk 'BEGIN{k=ENVIRON["KEY"]; v=ENVIRON["VALUE"]; done=0}
+    index($0, k"=")==1 && !done {print k"="v; done=1; next} {print}
+    END{if(!done) print k"="v}' "$file" > "$tmp"
+  cat "$tmp" > "$file"; rm -f "$tmp"
+}
+get_env() { grep -E "^$2=" "$1" 2>/dev/null | head -1 | cut -d= -f2- || true; }
+
+lc() { (cd "$LC" && docker compose -p "$LC_PROJECT" -f docker-compose.yml -f docker-compose.override.yml "$@"); }
+ci() { (cd "$CI" && docker compose -p "$CI_PROJECT" -f docker-compose.yaml -f docker-compose.mac.yml -f docker-compose.ken.yml "$@"); }
+mongo() { docker exec -i chat-mongodb mongosh LibreChat --quiet "$@"; }
+in_litellm() { docker exec -i litellm /app/.venv/bin/python "$@"; }
+
+wait_for() { # wait_for LABEL SECONDS COMMAND...
+  local label="$1" secs="$2"; shift 2
+  printf '  waiting for %s ' "$label"
+  for _ in $(seq 1 "$secs"); do
+    if "$@" >/dev/null 2>&1; then echo; ok "$label is up"; return 0; fi
+    printf '.'; sleep 1
+  done
+  echo; die "$label did not come up in ${secs}s. See: ./kenyon logs"
+}
+
+is_wsl() { grep -qi microsoft /proc/version 2>/dev/null; }
+
+detect_ip() {
+  local ip=""
+  if is_wsl && command -v powershell.exe >/dev/null; then
+    # Inside WSL, `hostname -I` is WSL's private address; staff need the Windows PC's address.
+    ip="$(powershell.exe -NoProfile -Command "(Get-NetIPAddress -AddressFamily IPv4 | Where-Object { \$_.InterfaceAlias -notmatch 'Loopback|vEthernet|WSL' -and \$_.PrefixOrigin -in 'Dhcp','Manual' } | Select-Object -First 1).IPAddress" 2>/dev/null | tr -d '\r')" || true
+    [ -n "$ip" ] && { echo "$ip"; return; }
+  fi
+  ip="$(hostname -I 2>/dev/null | awk '{print $1}')" || true
+  [ -z "$ip" ] && ip="$(ipconfig getifaddr en0 2>/dev/null)" || true
+  echo "${ip:-localhost}"
+}
+
+ask() { # ask VAR "Question" default
+  local var="$1" q="$2" def="${3:-}" ans
+  read -r -p "  $q${def:+ [$def]}: " ans </dev/tty || true
+  printf -v "$var" '%s' "${ans:-$def}"
+}
+
+# ---------------------------------------------------------------- steps
+check_prereqs() {
+  step "Checking this server"
+  for c in docker git curl awk; do command -v "$c" >/dev/null || die "'$c' is not installed."; done
+  docker info >/dev/null 2>&1 || die "Docker is installed but not running (or this user cannot use it)."
+  docker compose version >/dev/null 2>&1 || die "Docker Compose v2 is missing (the 'docker compose' command)."
+  ok "docker, docker compose, git and curl are available"
+  if is_wsl; then
+    case "$KIT" in /mnt/*) die "On Windows, put this kit inside WSL (e.g. ~/kenyon-ai), not on C: (/mnt/c). Files on C: are slow and break permissions." ;; esac
+    ok "Windows (WSL) detected"
+  fi
+  local mem_gb
+  mem_gb="$(docker info --format '{{.MemTotal}}' 2>/dev/null | awk '{print int($1/1024/1024/1024)}')"
+  [ "${mem_gb:-0}" -lt 6 ] && warn "Docker has only ${mem_gb} GB of memory. 8 GB or more is recommended." || ok "Docker has ${mem_gb} GB of memory"
+  local free_gb
+  free_gb="$(df -Pk "$KIT" | awk 'NR==2{print int($4/1024/1024)}')"
+  [ "${free_gb:-0}" -lt 15 ] && warn "Only ${free_gb} GB free disk. About 15 GB is needed (sandbox packages + images)." || ok "${free_gb} GB free disk"
+}
+
+ask_questions() {
+  step "A few questions (saved in kenyon.conf, asked only once)"
+  load_conf
+  if [ -z "${PUBLIC_URL:-}" ]; then
+    echo "  The address staff will type in their browser."
+    echo "  Use http://<server-ip>:3080, or your https:// name if IT puts HTTPS in front."
+    ask PUBLIC_URL "Chat address" "http://$(detect_ip):3080"
+    save_conf PUBLIC_URL "$PUBLIC_URL"
+  else ok "Chat address: $PUBLIC_URL"; fi
+  if [ -z "${ALLOW_REGISTRATION:-}" ]; then
+    ask ans "Let staff create their own accounts on the sign-in page? (y/n)" "y"
+    case "$ans" in [Nn]*) ALLOW_REGISTRATION=false ;; *) ALLOW_REGISTRATION=true ;; esac
+    save_conf ALLOW_REGISTRATION "$ALLOW_REGISTRATION"
+  else ok "Staff self sign-up: $ALLOW_REGISTRATION"; fi
+}
+
+fetch_code() {
+  step "Getting LibreChat and the code interpreter (pinned versions)"
+  load_versions
+  mkdir -p "$APP"
+  checkout "$LC" "$LIBRECHAT_REPO" "$LIBRECHAT_GIT_REF" LibreChat
+  checkout "$CI" "$CODE_INTERPRETER_REPO" "$CODE_INTERPRETER_GIT_REF" "code interpreter"
+}
+checkout() { # checkout DIR REPO REF LABEL
+  local dir="$1" repo="$2" ref="$3" label="$4"
+  if [ ! -d "$dir/.git" ]; then
+    git clone --quiet --filter=blob:none "$repo" "$dir"
+  fi
+  if [ "$(git -C "$dir" rev-parse HEAD)" != "$ref" ]; then
+    git -C "$dir" fetch --quiet origin
+    git -C "$dir" -c advice.detachedHead=false checkout --quiet "$ref"
+  fi
+  ok "$label at ${ref:0:10}"
+}
+
+write_env_files() {
+  step "Writing settings and generating secrets"
+  load_conf; load_versions
+  local lcenv="$LC/.env" llenv="$LC/litellm/.env" cienv="$CI/.env"
+  mkdir -p "$LC/litellm"
+
+  if [ ! -f "$lcenv" ] || [ ! -f "$cienv" ]; then
+    [ -f "$lcenv" ] && die "$lcenv exists but $cienv does not. They share keys; restore both from a backup."
+    [ -f "$cienv" ] && die "$cienv exists but $lcenv does not. They share keys; restore both from a backup."
+    local keys; keys="$(docker run --rm -i "$NODE_IMAGE" node - < "$KIT/scripts/genkeys.js")"
+    cp "$LC/.env.example" "$lcenv"
+    : > "$cienv"
+    local line k v
+    while IFS= read -r line; do
+      k="${line%%=*}"; v="${line#*=}"
+      case "$k" in
+        CODEAPI_JWT_JWKS_JSON|CODEAPI_INTERNAL_SERVICE_TOKEN|CODEAPI_EGRESS_GRANT_SECRET|CODEAPI_BRIDGE_TOKEN|CODEAPI_EXECUTION_MANIFEST_PRIVATE_KEY|SANDBOX_EXECUTION_MANIFEST_PUBLIC_KEY)
+          set_env "$cienv" "$k" "$v" ;;
+        *) set_env "$lcenv" "$k" "$v" ;;
+      esac
+    done <<< "$keys"
+    ok "new secrets generated (they stay on this server, never in git)"
+  else
+    merge_new_example_settings
+    ok "existing secrets kept"
+  fi
+
+  # LibreChat settings (safe to re-apply every time)
+  set_env "$lcenv" DOMAIN_CLIENT "$PUBLIC_URL"
+  set_env "$lcenv" DOMAIN_SERVER "$PUBLIC_URL"
+  set_env "$lcenv" ALLOW_REGISTRATION "$ALLOW_REGISTRATION"
+  set_env "$lcenv" APP_TITLE "Kenyon AI"
+  set_env "$lcenv" ENDPOINTS "custom,agents"
+  set_env "$lcenv" ENABLE_INSIGHTS "false"
+  set_env "$lcenv" UID "$(id -u)"
+  set_env "$lcenv" GID "$(id -g)"
+  set_env "$lcenv" LIBRECHAT_CODE_BASEURL "http://codeapi:3112/v1"
+  set_env "$lcenv" CODEAPI_AUTH_PROVIDER "librechat-jwt"
+  set_env "$lcenv" CODEAPI_JWT_ALGORITHM "EdDSA"
+  set_env "$lcenv" CODEAPI_JWT_ISSUER "librechat"
+  set_env "$lcenv" CODEAPI_JWT_AUDIENCE "codeapi"
+  set_env "$lcenv" CODEAPI_JWT_TTL_SECONDS "300"
+  set_env "$lcenv" CODEAPI_JWT_MINT_CACHE_SECONDS "30"
+  set_env "$lcenv" CODEAPI_JWT_SINGLE_TENANT_ID "legacy"
+  case "$PUBLIC_URL" in https://*) set_env "$lcenv" ADMIN_PANEL_SESSION_COOKIE_SECURE true ;; esac
+
+  # Code interpreter settings
+  set_env "$cienv" KVM_ENABLED false
+  set_env "$cienv" LOCAL_MODE false
+  set_env "$cienv" CODEAPI_AUTH_PROVIDER librechat-jwt
+  set_env "$cienv" CODEAPI_JWT_ISSUER librechat
+  set_env "$cienv" CODEAPI_JWT_AUDIENCE codeapi
+  set_env "$cienv" CODEAPI_JWT_ALLOWED_ALGS EdDSA
+  set_env "$cienv" CODEAPI_JWT_CLOCK_SKEW_SECONDS 30
+  set_env "$cienv" CODEAPI_JWT_MAX_TTL_SECONDS 300
+  set_env "$cienv" CODEAPI_JWT_KEY_CACHE_TTL_SECONDS 30
+  set_env "$cienv" CODEAPI_JWT_SINGLE_TENANT_ID legacy
+
+  # OpenAI key (asked once, typed by IT on the server)
+  touch "$llenv"
+  if [ -z "$(get_env "$llenv" OPENAI_API_KEY)" ]; then
+    echo
+    echo "  Paste the company OpenAI API key (input is hidden; it is stored only in"
+    echo "  app/LibreChat/litellm/.env on this server)."
+    local key=""
+    read -r -s -p "  OpenAI API key: " key </dev/tty || true; echo
+    [ -n "$key" ] || die "An OpenAI API key is needed. Run ./kenyon setup again when you have it."
+    set_env "$llenv" OPENAI_API_KEY "$key"
+    unset key
+  fi
+  [ -n "$(get_env "$llenv" ANTHROPIC_API_KEY)" ] || set_env "$llenv" ANTHROPIC_API_KEY ""
+  chmod 600 "$lcenv" "$llenv" "$cienv"
+  ok "settings written"
+}
+
+# After an upgrade, LibreChat may add new settings to .env.example: add any missing ones.
+merge_new_example_settings() {
+  local added=0 k line
+  while IFS= read -r line; do
+    k="${line%%=*}"
+    if ! grep -qE "^$k=" "$LC/.env"; then echo "$line" >> "$LC/.env"; added=$((added+1)); fi
+  done < <(grep -E '^[A-Z0-9_]+=' "$LC/.env.example")
+  [ "$added" -gt 0 ] && ok "$added new LibreChat settings added with their default values" || true
+}
+
+copy_config() {
+  step "Copying Kenyon configuration into place"
+  cp "$KIT/config/librechat/librechat.yaml" "$LC/librechat.yaml"
+  cp "$KIT/config/librechat/docker-compose.override.yml" "$LC/docker-compose.override.yml"
+  mkdir -p "$LC/litellm"
+  cp "$KIT/config/litellm/config.yaml" "$KIT/config/litellm/guardrail_notice.py" "$KIT/config/litellm/presidio-recognizers.json" "$LC/litellm/"
+  cp "$KIT/config/code-interpreter/docker-compose.ken.yml" "$CI/docker-compose.ken.yml"
+  ok "librechat.yaml, policy system config, checklist plug-in, masking patterns"
+}
+
+build_sandbox() {
+  step "Preparing the file workspace (code interpreter)"
+  if [ ! -d "$CI/data/pkgs/python" ]; then
+    echo "  Building the Python/Node packages it uses to make Word, Excel and PDF files."
+    echo "  This runs once and takes a while (often 20-40 minutes)."
+    (cd "$CI" && ./build-packages.sh) > "$KIT/build-packages.log" 2>&1 || die "Package build failed. See build-packages.log"
+    ok "packages built"
+  else ok "packages already built"; fi
+  load_versions
+  ci build --quiet > "$KIT/build-images.log" 2>&1 || die "Image build failed. See build-images.log"
+  ok "images built"
+}
+
+start_all() {
+  step "Starting everything"
+  load_versions
+  lc up -d --remove-orphans > "$KIT/start.log" 2>&1 || die "Could not start the chat app. See start.log"
+  ci up -d --remove-orphans >> "$KIT/start.log" 2>&1 || die "Could not start the file workspace. See start.log"
+  ok "containers started"
+  local port; port="$(get_env "$LC/.env" PORT)"; port="${port:-3080}"
+  wait_for "the policy system" 180 curl -sf http://localhost:4000/health/liveliness
+  wait_for "the chat app" 240 curl -sf "http://localhost:$port/health"
+  wait_for "the file workspace" 240 docker exec LibreChat wget -qO- -T3 http://codeapi:3112/v1/health
+}
+
+apply_settings() { # apply_settings [--reset-guardrails]
+  step "Applying company policies"
+  docker cp "$KIT/scripts/sync_guardrails.py" litellm:/tmp/sync_guardrails.py
+  docker cp "$KIT/seed/guardrails.json" litellm:/tmp/guardrails.json
+  in_litellm /tmp/sync_guardrails.py /tmp/guardrails.json ${1:-}
+
+  wait_for "staff role" 60 sh -c "docker exec chat-mongodb mongosh LibreChat --quiet --eval 'quit(db.roles.countDocuments({name:\"USER\"}) ? 0 : 1)'"
+  local perms changed
+  perms="$(cat "$KIT/seed/user-role-permissions.json")"
+  changed="$(mongo --eval "
+    const want = $perms; const set = {};
+    for (const [k, v] of Object.entries(want)) set['permissions.' + k] = v;
+    const r = db.roles.updateOne({name: 'USER'}, {\$set: set});
+    print(r.modifiedCount);")"
+  if [ "$changed" != "0" ]; then
+    lc restart api >/dev/null 2>&1
+    local port; port="$(get_env "$LC/.env" PORT)"
+    wait_for "the chat app" 240 curl -sf "http://localhost:${port:-3080}/health"
+    ok "staff access settings applied"
+  else ok "staff access settings already up to date"; fi
+}
+
+restart_for_config() {
+  lc restart litellm api >/dev/null 2>&1
+  local port; port="$(get_env "$LC/.env" PORT)"; port="${port:-3080}"
+  wait_for "the policy system" 180 curl -sf http://localhost:4000/health/liveliness
+  wait_for "the chat app" 240 curl -sf "http://localhost:$port/health"
+}
+
+ensure_admins() {
+  step "Admin accounts"
+  local n; n="$(mongo --eval 'print(db.users.countDocuments({role:"ADMIN"}))')"
+  if [ "$n" = "0" ]; then
+    echo "  No chat admin yet. Create the first one now (you will choose a password)."
+    cmd_create_admin
+  else ok "$n chat admin account(s) exist"; fi
+  load_conf
+  if [ -z "${LITELLM_ADMIN_EMAIL:-}" ]; then
+    echo
+    echo "  The policy dashboard (guardrails, models, usage) has its own admin sign-in."
+    local email; ask email "Email for the policy dashboard admin" ""
+    if [ -n "$email" ]; then cmd_dashboard_admin "$email"; fi
+  else ok "policy dashboard admin: $LITELLM_ADMIN_EMAIL"; fi
+}
+
+summary() {
+  load_conf
+  local host; host="$(echo "$PUBLIC_URL" | sed -E 's#^https?://##; s#[:/].*$##')"
+  echo
+  bold "Kenyon AI is running"
+  echo "  Chat (staff):        $PUBLIC_URL"
+  echo "  Policy dashboard:    http://$host:4000/ui   (IT only: firewall port 4000 to IT)"
+  echo "  Admin panel:         http://$host:$(get_env "$LC/.env" ADMIN_PANEL_PORT | grep . || echo 3000)"
+  echo
+  echo "  Useful next:  ./kenyon status   ./kenyon add-user   ./kenyon backup   ./kenyon help"
+}
+
+# ---------------------------------------------------------------- commands
+cmd_setup() {
+  bold "Kenyon AI setup"
+  check_prereqs
+  ask_questions
+  fetch_code
+  write_env_files
+  copy_config
+  build_sandbox
+  start_all
+  apply_settings
+  [ "${1:-}" = "--no-admin" ] || ensure_admins
+  cmd_test || warn "Setup finished, but a check failed. Fix it, then run ./kenyon test"
+  summary
+}
+
+cmd_apply() { # after `git pull` of this kit, or after editing config/
+  load_versions
+  fetch_code
+  write_env_files
+  copy_config
+  ci build --quiet > "$KIT/build-images.log" 2>&1 || die "Image build failed. See build-images.log"
+  start_all
+  restart_for_config
+  apply_settings "${1:-}"
+  cmd_test
+}
+
+cmd_test() {
+  step "Testing"
+  local port fail=0; port="$(get_env "$LC/.env" PORT)"; port="${port:-3080}"
+  if curl -sf "http://localhost:$port/health" >/dev/null; then echo "  PASS  chat app responds"; else echo "  FAIL  chat app responds"; fail=1; fi
+  if docker exec LibreChat wget -qO- -T5 http://codeapi:3112/v1/health >/dev/null 2>&1; then echo "  PASS  file workspace reachable from chat app"; else echo "  FAIL  file workspace reachable from chat app"; fail=1; fi
+  local perms; perms="$(cat "$KIT/seed/user-role-permissions.json")"
+  if [ "$(mongo --eval "const w=$perms; const r=db.roles.findOne({name:'USER'}).permissions; let ok=true; for (const [k,v] of Object.entries(w)) for (const [p,b] of Object.entries(v)) if ((r[k]||{})[p]!==b) ok=false; print(ok)")" = "true" ]; then
+    echo "  PASS  staff access restrictions in place"; else echo "  FAIL  staff access restrictions in place"; fail=1; fi
+  docker cp "$KIT/scripts/smoke_test.py" litellm:/tmp/smoke_test.py
+  in_litellm /tmp/smoke_test.py || fail=1
+  [ "$fail" = 0 ] && ok "all checks passed" || { warn "some checks failed"; return 1; }
+}
+
+cmd_create_admin() {
+  local email; ask email "Admin email" ""
+  [ -n "$email" ] || die "An email is needed."
+  docker exec -it -w /app LibreChat node config/create-user.js "$email" </dev/tty
+  mongo --eval "db.users.updateOne({email: '$email'}, {\$set: {role: 'ADMIN'}})" >/dev/null
+  ok "$email is a chat admin"
+}
+
+cmd_add_user() {
+  echo "  Creates a staff account (normal access). Leave the password empty to generate one."
+  local email; ask email "Staff email" ""
+  [ -n "$email" ] || die "An email is needed."
+  docker exec -it -w /app LibreChat node config/create-user.js "$email" </dev/tty
+}
+
+cmd_dashboard_admin() {
+  local email="${1:-}"; [ -n "$email" ] || ask email "Dashboard admin email" ""
+  local key; key="$(get_env "$LC/.env" LITELLM_MASTER_KEY)"
+  local out; out="$(curl -s -m 30 http://localhost:4000/user/new -H "Authorization: Bearer $key" -H 'Content-Type: application/json' \
+      -d "{\"user_email\":\"$email\",\"user_role\":\"proxy_admin\",\"auto_create_key\":false}")"
+  local uid; uid="$(echo "$out" | sed -nE 's/.*"user_id": *"([^"]+)".*/\1/p')"
+  [ -n "$uid" ] || die "Could not create the dashboard admin: $(echo "$out" | head -c 300)"
+  local inv; inv="$(curl -s -m 30 http://localhost:4000/invitation/new -H "Authorization: Bearer $key" -H 'Content-Type: application/json' -d "{\"user_id\":\"$uid\"}")"
+  local id; id="$(echo "$inv" | sed -nE 's/.*"id": *"([^"]+)".*/\1/p')"
+  load_conf
+  local host; host="$(echo "${PUBLIC_URL:-http://localhost}" | sed -E 's#^https?://##; s#[:/].*$##')"
+  save_conf LITELLM_ADMIN_EMAIL "$email"
+  ok "dashboard admin created. Open this link once to choose the password (valid 7 days):"
+  echo "    http://$host:4000/ui?invitation_id=$id"
+}
+
+cmd_backup() {
+  step "Backing up"
+  local dir="$KIT/backups/$(date +%Y-%m-%d_%H%M%S)"
+  mkdir -p "$dir"; chmod 700 "$KIT/backups" "$dir"
+  docker exec chat-mongodb mongodump --quiet --archive --gzip --db LibreChat > "$dir/librechat-mongo.archive.gz"; ok "chats, users and settings"
+  docker exec litellm-db pg_dump -U litellm -Fc litellm > "$dir/litellm.pgdump"; ok "policy system (guardrails, usage)"
+  docker exec vectordb pg_dump -U myuser -Fc mydatabase > "$dir/vectordb.pgdump"; ok "file search index"
+  tar -czf "$dir/files.tar.gz" -C "$KIT" kenyon.conf -C "$APP" LibreChat/.env LibreChat/litellm/.env code-interpreter/.env LibreChat/uploads LibreChat/images 2>/dev/null || true
+  ok "uploaded files, images and secrets"
+  chmod 600 "$dir"/*
+  echo "  Saved to $dir"
+  echo "  It contains secrets and company data: copy it to safe storage, not to git."
+}
+
+cmd_restore() {
+  local dir="${1:-}"; [ -d "$dir" ] || die "Usage: ./kenyon restore backups/<date>"
+  dir="$(cd "$dir" && pwd)"
+  ans="${KENYON_CONFIRM:-}"
+  [ "$ans" = "RESTORE" ] || ask ans "This replaces ALL current chats, users and policy settings with the backup. Type RESTORE to continue" ""
+  [ "$ans" = "RESTORE" ] || die "Cancelled."
+  load_versions
+  step "Restoring from $dir"
+  tar -xzf "$dir/files.tar.gz" -C "$APP" --exclude kenyon.conf 2>/dev/null || true
+  tar -xzf "$dir/files.tar.gz" -C "$KIT" kenyon.conf 2>/dev/null || true
+  lc stop api litellm rag_api >/dev/null 2>&1
+  # The backup's secrets replace this server's; keep the policy database password in step.
+  local dbpw; dbpw="$(get_env "$LC/.env" LITELLM_DB_PASSWORD)"
+  docker exec litellm-db psql -q -U litellm -d litellm -c "ALTER USER litellm PASSWORD '$dbpw'" >/dev/null
+  docker exec -i chat-mongodb mongorestore --quiet --drop --archive --gzip < "$dir/librechat-mongo.archive.gz"; ok "chats, users and settings"
+  docker exec -i litellm-db pg_restore -U litellm -d litellm --clean --if-exists < "$dir/litellm.pgdump" 2>/dev/null || true; ok "policy system"
+  docker exec -i vectordb pg_restore -U myuser -d mydatabase --clean --if-exists < "$dir/vectordb.pgdump" 2>/dev/null || true; ok "file search index"
+  lc up -d >/dev/null 2>&1
+  restart_for_config
+  cmd_test || true
+}
+
+cmd_save_settings() {
+  step "Saving current dashboard and staff settings into the kit"
+  docker cp "$KIT/scripts/sync_guardrails.py" litellm:/tmp/sync_guardrails.py
+  in_litellm /tmp/sync_guardrails.py --export > "$KIT/seed/guardrails.json.new"
+  mv "$KIT/seed/guardrails.json.new" "$KIT/seed/guardrails.json"
+  mongo --eval 'print(EJSON.stringify(db.roles.findOne({name:"USER"}).permissions))' > "$KIT/seed/user-role-permissions.json"
+  ok "seed/guardrails.json and seed/user-role-permissions.json updated"
+  echo "  Commit them so other servers get the same policies:  git add seed && git commit -m 'Update policies'"
+}
+
+cmd_upgrade() {
+  bold "Upgrade to the latest LibreChat, LiteLLM and Presidio"
+  [ -f "$LC/.env" ] || die "Nothing installed yet. Run ./kenyon setup first."
+  cmd_backup
+  local saved="$KIT/versions.env.before-upgrade"
+  cp "$KIT/versions.env" "$saved"
+  load_versions
+
+  step "Looking for new versions"
+  local changes=0 name tag cur new repo
+  for name in $(grep -oE '^[A-Z_]+_TAG' "$KIT/versions.env" | sed 's/_TAG$//'); do
+    tag="$(get_env "$KIT/versions.env" "${name}_TAG")"; cur="$(get_env "$KIT/versions.env" "${name}_IMAGE")"
+    docker pull --quiet "$tag" >/dev/null || { warn "could not pull $tag"; continue; }
+    repo="${tag%:*}"
+    new="$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$tag" | grep -F "${repo##*/}@" | head -1)"
+    [ -n "$new" ] || continue
+    new="${repo}@${new##*@}"
+    if [ "$new" != "$cur" ]; then set_env "$KIT/versions.env" "${name}_IMAGE" "$new"; echo "  new  $tag"; changes=$((changes+1)); fi
+  done
+  for pair in "LIBRECHAT:$LC" "CODE_INTERPRETER:$CI"; do
+    name="${pair%%:*}"; local dir="${pair#*:}"
+    local branch; branch="$(get_env "$KIT/versions.env" "${name}_BRANCH")"
+    git -C "$dir" fetch --quiet origin "$branch"
+    new="$(git -C "$dir" rev-parse "origin/$branch")"; cur="$(get_env "$KIT/versions.env" "${name}_GIT_REF")"
+    if [ "$new" != "$cur" ]; then
+      set_env "$KIT/versions.env" "${name}_GIT_REF" "$new"
+      echo "  new  $name code: $(git -C "$dir" rev-list --count "$cur..$new" 2>/dev/null || echo '?') commits"
+      changes=$((changes+1))
+    fi
+  done
+  if [ "$changes" = 0 ]; then ok "already up to date"; rm -f "$saved"; return 0; fi
+
+  step "Installing and testing the new versions"
+  if cmd_apply; then
+    rm -f "$saved"
+    echo
+    ok "Upgrade done and tested. Commit versions.env so other servers use the same versions:"
+    echo "    git add versions.env && git commit -m 'Upgrade to tested versions'"
+  else
+    warn "The new versions failed a check."
+    ask ans "Roll back to the previous versions? (Y/n)" "Y"
+    case "$ans" in [Nn]*) echo "  Kept the new versions. Previous versions are in $saved";;
+      *) mv "$saved" "$KIT/versions.env"; cmd_apply || true
+         warn "Rolled back. If data looks wrong, restore the backup made before the upgrade: ./kenyon restore backups/<latest>";;
+    esac
+  fi
+}
+
+cmd_help() {
+  cat <<EOF
+Kenyon AI
+
+  ./kenyon setup              First install on a new server (safe to run again)
+  ./kenyon status             Show what is running
+  ./kenyon start | stop       Start or stop everything
+  ./kenyon logs [service]     Follow logs (e.g. litellm, api)
+  ./kenyon test               Check chat, file workspace, staff limits and masking
+
+  ./kenyon add-user           Create a staff account
+  ./kenyon create-admin       Create a chat admin account
+  ./kenyon dashboard-admin    Invite an admin to the policy dashboard
+
+  ./kenyon apply              Use updated config/ or seed/ (after git pull of this kit)
+  ./kenyon apply --reset-guardrails   ...and overwrite dashboard edits with the kit's guardrails
+  ./kenyon save-settings      Save guardrails/staff settings changed in the dashboard into the kit
+  ./kenyon upgrade            Back up, move to the latest versions, test, roll back on failure
+
+  ./kenyon backup             Back up chats, users, policies and files to backups/
+  ./kenyon restore <dir>      Restore a backup
+EOF
+}
+
+cmd="${1:-help}"; shift || true
+case "$cmd" in
+  setup)           cmd_setup "${1:-}" ;;
+  apply)           cmd_apply "${1:-}" ;;
+  test)            load_versions; cmd_test ;;
+  start)           load_versions; start_all ;;
+  stop)            load_versions; ci stop; lc stop ;;
+  status)          load_versions; lc ps --format 'table {{.Name}}\t{{.Status}}'; ci ps --format 'table {{.Name}}\t{{.Status}}' ;;
+  logs)            load_versions; if [ -n "${1:-}" ]; then lc logs -f --tail 100 "$1" 2>/dev/null || ci logs -f --tail 100 "$1"; else lc logs -f --tail 50; fi ;;
+  add-user)        cmd_add_user ;;
+  create-admin)    cmd_create_admin ;;
+  dashboard-admin) cmd_dashboard_admin "${1:-}" ;;
+  save-settings)   cmd_save_settings ;;
+  upgrade)         cmd_upgrade ;;
+  backup)          cmd_backup ;;
+  restore)         load_versions; cmd_restore "${1:-}" ;;
+  help|-h|--help)  cmd_help ;;
+  *)               cmd_help; exit 1 ;;
+esac

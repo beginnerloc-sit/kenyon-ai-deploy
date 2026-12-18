@@ -1,0 +1,29 @@
+# Kenyon AI overrides for the code interpreter (file workspace).
+# Managed by kenyon-ai-deploy: edit here and run `./kenyon apply`.
+# - Nothing is published on the host: everything stays on Docker's internal networks.
+# - The API joins LibreChat's network as "codeapi" (LibreChat already has a service named "api").
+services:
+  api:
+    ports: !reset []
+    networks:
+      default: {}
+      librechat:
+        aliases: [codeapi]
+  egress_gateway:
+    ports: !reset []
+  sandbox-runner:
+    ports: !reset []
+  file_server:
+    ports: !reset []
+  redis:
+    image: ${REDIS_IMAGE:?start with ./kenyon}
+    ports: !reset []
+  minio:
+    # quay.io/minio/minio is no longer publicly pullable; Chainguard ships the same MinIO server.
+    image: ${MINIO_IMAGE:?start with ./kenyon}
+    ports: !reset []
+
+networks:
+  librechat:
+    external: true
+    name: ${LIBRECHAT_NETWORK:?start with ./kenyon}

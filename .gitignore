@@ -1,0 +1,7 @@
+# Created on each server by ./kenyon setup. Never commit: contains secrets and company data.
+app/
+backups/
+kenyon.conf
+versions.env.before-upgrade
+*.log
+seed/*.new

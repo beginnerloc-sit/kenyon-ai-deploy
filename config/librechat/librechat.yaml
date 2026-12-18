@@ -1,0 +1,80 @@
+# LibreChat config — full reference: librechat.example.yaml
+version: 1.3.19
+cache: true
+
+endpoints:
+  # Let LibreChat reach the LiteLLM container on the internal Docker network.
+  allowedAddresses:
+    - 'litellm:4000'
+  custom:
+    - name: 'LiteLLM'
+      apiKey: '${LITELLM_MASTER_KEY}'
+      baseURL: 'http://litellm:4000/v1'
+      models:
+        default: ['gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-5.5', 'gpt-5.5-pro', 'gpt-5.4-mini', 'gpt-5.4-nano', 'gpt-4.1-mini']
+        fetch: true   # pull the live list from LiteLLM's /v1/models
+      titleConvo: true
+      titleModel: 'gpt-5.4-nano'   # cheap model for auto-naming chats
+      modelDisplayLabel: 'LiteLLM'
+
+# How uploaded files reach the model. "text" = LibreChat extracts the text and puts it in
+# the message, so LiteLLM guardrails can scan/mask it. "provider" = the raw file is sent as
+# an attachment, which LiteLLM guardrails cannot read. Applies even when a user picks
+# "Upload to Provider" in the attach menu.
+fileConfig:
+  defaultLLMDeliveryPath:
+    fallback: text
+    overrides:
+      'application/pdf': text
+      'image/*': provider   # no OCR configured, so images can't be turned into text (not scanned)
+
+# Preset assistants shown in the model menu. Run Code is on by default so plain requests
+# like "make me a quotation in Word" produce a real downloadable file.
+modelSpecs:
+  prioritize: true
+  addedEndpoints: ['LiteLLM']   # keep the full LiteLLM model list available too
+  list:
+    - name: kenyon-assistant
+      label: 'Kenyon Assistant'
+      description: 'Chat, and create Word, Excel, PowerPoint and PDF files on request.'
+      default: true
+      executeCode: true
+      preset:
+        endpoint: 'LiteLLM'
+        model: 'gpt-6.3-astra'
+        promptPrefix: &docInstructions |
+          You are a helpful workplace assistant for office staff who are not technical.
+
+          When the user asks for a document, spreadsheet, presentation or PDF (for example a
+          quotation, invoice, purchase order, report, letter, table or slide deck), create the
+          actual file with the code tool and save it in /mnt/data so it appears for download.
+          - Word: python-docx. Excel: openpyxl with real formulas for totals. PDF: reportlab.
+            PowerPoint: python-pptx.
+          - Make it look professional: clear title, date, tidy tables, totals where relevant.
+          - Choose a sensible file name. If the user doesn't name a format, pick the most
+            suitable one (Word for letters and quotations, Excel for numbers and lists).
+          - Never show code, file paths, library names or technical steps in your reply.
+            Reply in one or two plain sentences saying what the file contains.
+
+          For confidentiality, some names and numbers reach you as placeholders such as
+          <COMPANY_1>, <CLIENT_2> or <QUOTATION_3>. The real values are filled back in
+          automatically after you reply. Copy each placeholder exactly as written (angle
+          brackets and number included) wherever that value belongs, in replies and inside
+          files. Always type each placeholder as one complete literal string, e.g.
+          'To: <CLIENT_2>'. Never build one from pieces (no concatenation, f-strings, format(),
+          variables holding parts, or loops), and never rename, reformat, translate or spell out
+          a placeholder, guess the real value, or mention placeholders to the user.
+          Write each file in a single code run. Do not open, print or re-check the file's text
+          afterwards: placeholders shown in code output can carry different numbers, which is
+          normal and does not mean anything is wrong. Print only a short line such as
+          "saved" at the end of the code. Some details may also appear
+          as [..._REDACTED]; those cannot be filled back in, so keep them and remind the user
+          to complete them before sending.
+    - name: kenyon-assistant-fast
+      label: 'Kenyon Assistant (Fast)'
+      description: 'Quicker and cheaper, for simple questions and files.'
+      executeCode: true
+      preset:
+        endpoint: 'LiteLLM'
+        model: 'gpt-5.4-mini'
+        promptPrefix: *docInstructions

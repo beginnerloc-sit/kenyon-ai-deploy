@@ -1,0 +1,55 @@
+[
+  {
+    "name": "company_recognizer",
+    "supported_language": "en",
+    "supported_entity": "COMPANY",
+    "patterns": [
+      {
+        "name": "company",
+        "regex": "kenyon(?:\\s+(?:pte\\.?|private)\\s*(?:ltd\\.?|limited))?",
+        "score": 0.9
+      }
+    ]
+  },
+  {
+    "name": "client_recognizer",
+    "supported_language": "en",
+    "supported_entity": "CLIENT",
+    "patterns": [
+      {
+        "name": "client",
+        "regex": "\\b(?:apple(?:\\s+inc\\.?)?)\\b",
+        "score": 0.9
+      }
+    ]
+  },
+  {
+    "name": "quotation_recognizer",
+    "supported_language": "en",
+    "supported_entity": "QUOTATION",
+    "patterns": [
+      {
+        "name": "quotation",
+        "regex": "\\b(?:quotation|qtn|quote)[ \\t]*(?:no\\.?|number|num|ref\\.?)?[ \\t]*[:#.-]?[ \\t]*(?=[A-Z0-9/-]*\\d)[A-Z0-9][A-Z0-9/-]{2,}",
+        "score": 0.9
+      },
+      {
+        "name": "quotation_number",
+        "regex": "\\b(?:QT|QTN)[-/ ]?\\d{2,4}(?:[-/]\\d{1,6})+\\b",
+        "score": 0.9
+      }
+    ]
+  },
+  {
+    "name": "purchase_order_recognizer",
+    "supported_language": "en",
+    "supported_entity": "PURCHASE_ORDER",
+    "patterns": [
+      {
+        "name": "purchase_order",
+        "regex": "\\b(?:P\\.?[ \\t]?O\\.?|purchase[ \\t]+order)[ \\t]*(?:no\\.?|number|num|ref\\.?)?[ \\t]*[:#.-]?[ \\t]*(?=[A-Z0-9/-]*\\d)[A-Z0-9][A-Z0-9/-]{2,}",
+        "score": 0.9
+      }
+    ]
+  }
+]

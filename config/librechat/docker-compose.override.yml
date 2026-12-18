@@ -1,0 +1,75 @@
+# Kenyon AI additions to LibreChat's docker-compose.yml.
+# Managed by kenyon-ai-deploy: edit the copy in config/librechat/ and run `./kenyon apply`.
+# Image versions come from versions.env (always start the stack with ./kenyon).
+services:
+  api:
+    image: ${LIBRECHAT_IMAGE:?start with ./kenyon}
+    depends_on:
+      - litellm
+    volumes:
+      - type: bind
+        source: ./librechat.yaml
+        target: /app/librechat.yaml
+
+  admin-panel:
+    image: ${ADMIN_PANEL_IMAGE:?start with ./kenyon}
+  mongodb:
+    image: ${MONGO_IMAGE:?start with ./kenyon}
+  meilisearch:
+    image: ${MEILI_IMAGE:?start with ./kenyon}
+  vectordb:
+    image: ${VECTORDB_IMAGE:?start with ./kenyon}
+  rag_api:
+    image: ${RAG_API_IMAGE:?start with ./kenyon}
+
+  # Company Policy System: model gateway + guardrails (dashboard on port 4000)
+  litellm:
+    container_name: litellm
+    image: ${LITELLM_IMAGE:?start with ./kenyon}
+    restart: always
+    command: ["--config", "/app/config.yaml", "--port", "4000"]
+    ports:
+      - "${LITELLM_BIND:-0.0.0.0}:4000:4000"
+    depends_on:
+      litellm-db:
+        condition: service_healthy
+    volumes:
+      - ./litellm/config.yaml:/app/config.yaml:ro
+      - ./litellm/presidio-recognizers.json:/app/presidio-recognizers.json:ro
+      - ./litellm/guardrail_notice.py:/app/guardrail_notice.py:ro
+    env_file:
+      - ./litellm/.env
+    environment:
+      - LITELLM_MASTER_KEY=${LITELLM_MASTER_KEY}
+      - DATABASE_URL=postgresql://litellm:${LITELLM_DB_PASSWORD}@litellm-db:5432/litellm
+      - STORE_MODEL_IN_DB=True
+
+  litellm-db:
+    container_name: litellm-db
+    image: ${LITELLM_DB_IMAGE:?start with ./kenyon}
+    restart: always
+    environment:
+      - POSTGRES_DB=litellm
+      - POSTGRES_USER=litellm
+      - POSTGRES_PASSWORD=${LITELLM_DB_PASSWORD}
+    volumes:
+      - litellm-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U litellm -d litellm"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # Presidio: detects and reversibly masks company data. Internal only, no host ports.
+  presidio-analyzer:
+    container_name: presidio-analyzer
+    image: ${PRESIDIO_ANALYZER_IMAGE:?start with ./kenyon}
+    restart: always
+
+  presidio-anonymizer:
+    container_name: presidio-anonymizer
+    image: ${PRESIDIO_ANONYMIZER_IMAGE:?start with ./kenyon}
+    restart: always
+
+volumes:
+  litellm-pgdata:
